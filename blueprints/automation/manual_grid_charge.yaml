@@ -178,7 +178,7 @@ action:
       - condition: template
         value_template: >
           {{ states(power_sensor_entity) not in ['unavailable', 'unknown', 'none']
-             and states(max_current_entity_id) not in ['unavailable', 'unknown', 'none'] }}
+             and states(max_current_entity_id) not in ['unavailable', 'none'] }}
       - variables:
           power_import: "{{ states(power_sensor_entity) | float(0) }}"
           current_max_amps: "{{ states(max_current_entity_id) | float(0) }}"
@@ -202,12 +202,13 @@ action:
                 data:
                   value: "{{ target_amps }}"
 
-          # RAISE only after sustained headroom
+          # RAISE only after sustained headroom (or immediately if current limit is unknown)
           - conditions:
               - condition: template
                 value_template: >
                   {{ target_amps | int > current_max_amps | int
-                     and (as_timestamp(now()) - as_timestamp(states[max_current_entity_id].last_changed)) > (cfg_raise_delay * 60) }}
+                     and (states(max_current_entity_id) == 'unknown'
+                          or (as_timestamp(now()) - as_timestamp(states[max_current_entity_id].last_changed)) > (cfg_raise_delay * 60)) }}
             sequence:
               - action: number.set_value
                 target:

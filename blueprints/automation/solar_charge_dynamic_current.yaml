@@ -164,7 +164,7 @@ action:
            and solar_charge_enabled | bool(false)
            and schedule_active | bool(false) }}
       power_sensor_ready: "{{ states(power_sensor_entity) not in ['unavailable', 'unknown', 'none'] }}"
-      current_entity_ready: "{{ states(max_current_entity_id) not in ['unavailable', 'unknown', 'none'] }}"
+      current_entity_ready: "{{ states(max_current_entity_id) not in ['unavailable', 'none'] }}"
       solar_charge_should_stop: >
         {{ current_entity_ready | bool(false)
            and current_limit_amps | float(0) != disabled_current | float(0)
