@@ -1,14 +1,15 @@
 blueprint:
   name: House Battery Grid Charge
   description: |
-    Enables house battery grid charging when the energy price, house grid consumption, and battery state of charge are below configurable thresholds, while accounting for tomorrow's estimated solar production.
-    - Uses the same energy price logic as Grid Charge (charges only while current energy price is at or below the maximum price)
+    Enables house battery grid charging when the energy price, house grid consumption, and battery state of charge are below configurable thresholds, while accounting for tomorrow's estimated solar production, and optionally holds the battery in standby during off-peak hours to avoid low-load inverter discharge losses.
+    - Uses the same energy price logic as Grid Charge (off-peak / cheap hours are when current energy price is at or below the maximum price)
     - Skips charging the house battery if tomorrow's estimated solar production is at or above the high solar threshold (default 25 kWh)
-    - If tomorrow's estimated solar production is below the low solar threshold (default 10 kWh), ignores the battery start threshold, sets the maximum fast-charging SoC to 100%, and starts charging whenever price and grid consumption allow it (while battery SoC < 100%)
-    - Otherwise, starts charging when the house battery SoC is below the start threshold and leaves the maximum fast-charging SoC untouched
+    - If tomorrow's estimated solar production is below the low solar threshold (default 7 kWh), ignores the battery start threshold, sets the maximum fast-charging SoC to 100%, and starts charging whenever price and grid consumption allow it (while battery SoC < 95% and not already charged recently)
+    - Otherwise, sets the maximum fast-charging SoC to the configured normal target (default 85%) and starts charging when the house battery SoC is below the start threshold
     - Relies on the inverter to stop charging when the battery reaches its target SoC, and only stops charging early if the energy price rises above the maximum or house grid consumption exceeds the threshold
+    - When off-peak battery hold is enabled, sets the inverter EMS mode to standby (default battery_standby) during cheap hours whenever the house battery is not actively fast-charging, and restores normal mode (default auto) when cheap hours end or before starting fast-charging
   domain: automation
-  source_url: https://github.com/yourusername/auto-charge
+  source_url: https://github.com/joaojeronimo/auto-charge/blob/main/blueprints/automation/house_battery_grid_charge.yaml
   input:
     energy_price_sensor:
       name: Energy Price Sensor
@@ -77,7 +78,7 @@ blueprint:
       description: >
         If estimated solar production tomorrow is below this threshold (in kWh),
         the battery start threshold is ignored and the maximum fast-charging SoC is set to 100%.
-      default: 10.0
+      default: 7.0
       selector:
         number:
           min: 0.0
@@ -102,11 +103,25 @@ blueprint:
       name: Fast Charging Maximum SoC Entity
       description: >
         Number entity that controls the maximum battery fast-charging SoC (in %).
-        Set to 100% when tomorrow's estimated solar production is below the low solar threshold; left untouched otherwise.
+        Set to 100% when tomorrow's estimated solar production is below the low solar threshold,
+        and to the Normal Fast Charging Maximum SoC otherwise.
       default: number.goodwe_fast_charging_soc
       selector:
         entity:
           domain: number
+
+    normal_fast_charging_soc:
+      name: Normal Fast Charging Maximum SoC
+      description: >
+        Target maximum fast-charging SoC (in %) when tomorrow's estimated solar production
+        is at or above the low solar threshold (and below the high solar threshold).
+      default: 85
+      selector:
+        number:
+          min: 0
+          max: 100
+          step: 1
+          unit_of_measurement: "%"
 
     battery_charge_switch:
       name: House Battery Charge Switch
@@ -114,6 +129,64 @@ blueprint:
       selector:
         entity:
           domain: switch
+
+    hold_battery_during_off_peak:
+      name: Prevent Battery Discharge During Off-Peak
+      description: >
+        When enabled, sets the inverter EMS mode to standby while the energy price is at or below
+        the maximum price and the house battery is not actively fast-charging, so the house runs
+        directly from cheap grid power instead of draining the battery.
+      default: true
+      selector:
+        boolean: {}
+
+    ems_mode_entity:
+      name: GoodWe EMS Mode Entity
+      description: Select entity for GoodWe EMS mode used to prevent battery discharge during off-peak hours.
+      default: select.goodwe_ems_mode
+      selector:
+        entity:
+          domain: select
+
+    ems_mode_standby_option:
+      name: EMS Mode During Off-Peak Standby
+      description: >
+        Option to set during off-peak hours when the battery should not discharge.
+        Aliases such as "Battery standby", "Battery idle", "Standby", and "Idle" are matched to the actual option exposed by the select entity.
+      default: "battery_standby"
+      selector:
+        select:
+          mode: dropdown
+          custom_value: true
+          options:
+            - label: "Battery standby / idle"
+              value: "battery_standby"
+            - label: "Backup"
+              value: "backup"
+            - label: "Conserve"
+              value: "conserve"
+            - label: "General"
+              value: "general"
+            - label: "Auto"
+              value: "auto"
+
+    ems_mode_normal_option:
+      name: EMS Mode Outside Off-Peak / While Charging
+      description: >
+        Option to restore when off-peak ends or before starting house battery fast-charging.
+        "Auto" and "General" are matched to the actual option exposed by the select entity.
+      default: "auto"
+      selector:
+        select:
+          mode: dropdown
+          custom_value: true
+          options:
+            - label: "Auto"
+              value: "auto"
+            - label: "General"
+              value: "general"
+            - label: "Self use"
+              value: "self_use"
 
 variables:
   energy_price_entity: !input energy_price_sensor
@@ -126,7 +199,12 @@ variables:
   cfg_low_solar_threshold: !input low_solar_threshold
   cfg_high_solar_threshold: !input high_solar_threshold
   fast_charging_soc_entity_id: !input fast_charging_soc_entity
+  cfg_normal_fast_charging_soc: !input normal_fast_charging_soc
   battery_charge_switch_entity: !input battery_charge_switch
+  cfg_hold_battery_during_off_peak: !input hold_battery_during_off_peak
+  ems_mode_entity_id: !input ems_mode_entity
+  cfg_ems_mode_standby_option: !input ems_mode_standby_option
+  cfg_ems_mode_normal_option: !input ems_mode_normal_option
 
 trigger:
   - id: "sync"
@@ -147,6 +225,12 @@ trigger:
   - id: "charge_switch_changed"
     platform: state
     entity_id: !input battery_charge_switch
+  - id: "ems_mode_changed"
+    platform: state
+    entity_id: !input ems_mode_entity
+  - id: "fast_charging_soc_changed"
+    platform: state
+    entity_id: !input fast_charging_soc_entity
   - id: "homeassistant_started"
     platform: homeassistant
     event: start
@@ -159,6 +243,8 @@ action:
       solar_forecast_ready: "{{ states(solar_forecast_tomorrow_entity) not in ['unavailable', 'unknown', 'none'] }}"
       fast_charging_soc_ready: "{{ states(fast_charging_soc_entity_id) not in ['unavailable', 'unknown', 'none'] }}"
       charge_switch_ready: "{{ states(battery_charge_switch_entity) not in ['unavailable', 'unknown', 'none'] }}"
+      ems_mode_entity_ready: "{{ states(ems_mode_entity_id) not in ['unavailable', 'unknown', 'none'] }}"
+      ems_mode_options: "{{ state_attr(ems_mode_entity_id, 'options') | default([], true) }}"
       current_energy_price: "{{ states(energy_price_entity) | float(999999) }}"
       house_grid_consumption: "{{ states(house_grid_consumption_entity) | float(999999) }}"
       battery_soc: "{{ states(battery_soc_entity) | float(100) }}"
@@ -171,6 +257,68 @@ action:
            else 0 }}
 
   - variables:
+      resolved_ems_mode_standby_option: >-
+        {%- set requested = cfg_ems_mode_standby_option | string | trim -%}
+        {%- set requested_key = requested | lower | replace('_', ' ') | replace('-', ' ') | replace(' mode', '') | trim -%}
+        {%- set aliases = ['battery standby', 'battery idle', 'standby', 'idle', 'backup'] -%}
+        {%- set ns = namespace(value='') -%}
+        {%- for option in ems_mode_options -%}
+          {%- set option_key = option | string | lower | replace('_', ' ') | replace('-', ' ') | replace(' mode', '') | trim -%}
+          {%- if option_key == requested_key -%}
+            {%- set ns.value = option -%}
+          {%- endif -%}
+        {%- endfor -%}
+        {%- if ns.value == '' and requested_key in aliases -%}
+          {%- for alias in aliases -%}
+            {%- for option in ems_mode_options -%}
+              {%- set option_key = option | string | lower | replace('_', ' ') | replace('-', ' ') | replace(' mode', '') | trim -%}
+              {%- if ns.value == '' and option_key == alias -%}
+                {%- set ns.value = option -%}
+              {%- endif -%}
+            {%- endfor -%}
+          {%- endfor -%}
+        {%- endif -%}
+        {%- if ns.value != '' -%}
+          {{ ns.value }}
+        {%- else -%}
+          {{ requested }}
+        {%- endif -%}
+      resolved_ems_mode_normal_option: >-
+        {%- set requested = cfg_ems_mode_normal_option | string | trim -%}
+        {%- set requested_key = requested | lower | replace('_', ' ') | replace('-', ' ') | replace(' mode', '') | trim -%}
+        {%- set aliases = ['auto', 'general', 'self use', 'self consumption'] -%}
+        {%- set ns = namespace(value='') -%}
+        {%- for option in ems_mode_options -%}
+          {%- set option_key = option | string | lower | replace('_', ' ') | replace('-', ' ') | replace(' mode', '') | trim -%}
+          {%- if option_key == requested_key -%}
+            {%- set ns.value = option -%}
+          {%- endif -%}
+        {%- endfor -%}
+        {%- if ns.value == '' and requested_key in aliases -%}
+          {%- for alias in aliases -%}
+            {%- for option in ems_mode_options -%}
+              {%- set option_key = option | string | lower | replace('_', ' ') | replace('-', ' ') | replace(' mode', '') | trim -%}
+              {%- if ns.value == '' and option_key == alias -%}
+                {%- set ns.value = option -%}
+              {%- endif -%}
+            {%- endfor -%}
+          {%- endfor -%}
+        {%- endif -%}
+        {%- if ns.value != '' -%}
+          {{ ns.value }}
+        {%- else -%}
+          {{ requested }}
+        {%- endif -%}
+
+  - variables:
+      ems_mode_standby_option_valid: >
+        {{ (resolved_ems_mode_standby_option | string) in ems_mode_options }}
+      ems_mode_normal_option_valid: >
+        {{ (resolved_ems_mode_normal_option | string) in ems_mode_options }}
+      ems_in_standby: >
+        {{ ems_mode_entity_ready | bool(false)
+           and ems_mode_standby_option_valid | bool(false)
+           and states(ems_mode_entity_id) == (resolved_ems_mode_standby_option | string) }}
       price_is_allowed: >
         {{ price_sensor_ready | bool(false)
            and current_energy_price | float(999999) <= cfg_max_energy_price | float(0) }}
@@ -179,7 +327,7 @@ action:
            and house_grid_consumption | float(999999) < cfg_max_grid_consumption | float(0) }}
       low_solar_tomorrow: >
         {{ solar_forecast_ready | bool(false)
-           and solar_forecast_tomorrow | float(0) < cfg_low_solar_threshold | float(10) }}
+           and solar_forecast_tomorrow | float(0) < cfg_low_solar_threshold | float(7) }}
       high_solar_tomorrow: >
         {{ solar_forecast_ready | bool(false)
            and solar_forecast_tomorrow | float(0) >= cfg_high_solar_threshold | float(25) }}
@@ -187,7 +335,7 @@ action:
         {{ (charge_switch_last_changed_ts | float(0)) >= as_timestamp(today_at('00:00:00'))
            or (as_timestamp(now()) - (charge_switch_last_changed_ts | float(0))) < 64800 }}
       target_fast_charging_soc: >
-        {{ 100.0 if (low_solar_tomorrow | bool(false)) else (current_fast_charging_soc | float(100)) }}
+        {{ 100.0 if (low_solar_tomorrow | bool(false)) else (cfg_normal_fast_charging_soc | float(85)) }}
       low_solar_topup_allowed: >
         {{ low_solar_tomorrow | bool(false)
            and not (already_charged_recently | bool(false))
@@ -209,6 +357,21 @@ action:
            and charge_switch_active | bool(false)
            and (not (price_is_allowed | bool(false))
                 or not (grid_consumption_is_allowed | bool(false))) }}
+      should_hold_standby: >
+        {{ cfg_hold_battery_during_off_peak | bool(false)
+           and price_is_allowed | bool(false)
+           and charge_switch_ready | bool(false)
+           and not (charge_switch_active | bool(false))
+           and ems_mode_entity_ready | bool(false)
+           and ems_mode_standby_option_valid | bool(false)
+           and not (ems_in_standby | bool(false)) }}
+      should_restore_normal_ems: >
+        {{ cfg_hold_battery_during_off_peak | bool(false)
+           and ems_mode_entity_ready | bool(false)
+           and ems_mode_normal_option_valid | bool(false)
+           and ems_in_standby | bool(false)
+           and (not (price_is_allowed | bool(false))
+                or (charge_switch_active | bool(false))) }}
 
   - choose:
       - alias: "Start house battery charging when price, grid consumption, solar forecast, and battery SOC allow it"
@@ -220,18 +383,34 @@ action:
               - conditions:
                   - condition: template
                     value_template: >
-                      {{ low_solar_tomorrow | bool(false)
-                         and fast_charging_soc_ready | bool(false)
-                         and (current_fast_charging_soc | float(0) - 100.0) | abs > 0.001 }}
+                      {{ cfg_hold_battery_during_off_peak | bool(false)
+                         and ems_mode_entity_ready | bool(false)
+                         and ems_mode_normal_option_valid | bool(false)
+                         and ems_in_standby | bool(false) }}
+                sequence:
+                  - service: select.select_option
+                    target:
+                      entity_id: !input ems_mode_entity
+                    data:
+                      option: "{{ resolved_ems_mode_normal_option }}"
+                  - wait_template: "{{ states(ems_mode_entity_id) == (resolved_ems_mode_normal_option | string) }}"
+                    timeout: "00:00:15"
+                    continue_on_timeout: true
+          - choose:
+              - conditions:
+                  - condition: template
+                    value_template: >
+                      {{ fast_charging_soc_ready | bool(false)
+                         and (current_fast_charging_soc | float(0) - (target_fast_charging_soc | float(85))) | abs > 0.001 }}
                 sequence:
                   - service: number.set_value
                     target:
                       entity_id: !input fast_charging_soc_entity
                     data:
-                      value: 100
+                      value: "{{ target_fast_charging_soc | int }}"
                   - wait_template: >
                       {{ states(fast_charging_soc_entity_id) not in ['unavailable', 'unknown', 'none']
-                         and (states(fast_charging_soc_entity_id) | float(0) - 100.0) | abs <= 0.001 }}
+                         and (states(fast_charging_soc_entity_id) | float(0) - (target_fast_charging_soc | float(85))) | abs <= 0.001 }}
                     timeout: "00:00:15"
                     continue_on_timeout: true
           - service: switch.turn_on
@@ -250,6 +429,69 @@ action:
             target:
               entity_id: !input battery_charge_switch
           - wait_template: "{{ states(battery_charge_switch_entity) == 'off' }}"
+            timeout: "00:00:15"
+            continue_on_timeout: true
+          - choose:
+              - conditions:
+                  - condition: template
+                    value_template: >
+                      {{ cfg_hold_battery_during_off_peak | bool(false)
+                         and price_is_allowed | bool(false)
+                         and ems_mode_entity_ready | bool(false)
+                         and ems_mode_standby_option_valid | bool(false)
+                         and states(ems_mode_entity_id) != (resolved_ems_mode_standby_option | string) }}
+                sequence:
+                  - service: select.select_option
+                    target:
+                      entity_id: !input ems_mode_entity
+                    data:
+                      option: "{{ resolved_ems_mode_standby_option }}"
+                  - wait_template: "{{ states(ems_mode_entity_id) == (resolved_ems_mode_standby_option | string) }}"
+                    timeout: "00:00:15"
+                    continue_on_timeout: true
+              - conditions:
+                  - condition: template
+                    value_template: >
+                      {{ cfg_hold_battery_during_off_peak | bool(false)
+                         and not (price_is_allowed | bool(false))
+                         and ems_mode_entity_ready | bool(false)
+                         and ems_mode_normal_option_valid | bool(false)
+                         and states(ems_mode_entity_id) == (resolved_ems_mode_standby_option | string) }}
+                sequence:
+                  - service: select.select_option
+                    target:
+                      entity_id: !input ems_mode_entity
+                    data:
+                      option: "{{ resolved_ems_mode_normal_option }}"
+                  - wait_template: "{{ states(ems_mode_entity_id) == (resolved_ems_mode_normal_option | string) }}"
+                    timeout: "00:00:15"
+                    continue_on_timeout: true
+
+      - alias: "Hold battery in standby during off-peak hours when not fast-charging"
+        conditions:
+          - condition: template
+            value_template: "{{ should_hold_standby | bool(false) }}"
+        sequence:
+          - service: select.select_option
+            target:
+              entity_id: !input ems_mode_entity
+            data:
+              option: "{{ resolved_ems_mode_standby_option }}"
+          - wait_template: "{{ states(ems_mode_entity_id) == (resolved_ems_mode_standby_option | string) }}"
+            timeout: "00:00:15"
+            continue_on_timeout: true
+
+      - alias: "Restore normal EMS mode when off-peak ends or while fast-charging"
+        conditions:
+          - condition: template
+            value_template: "{{ should_restore_normal_ems | bool(false) }}"
+        sequence:
+          - service: select.select_option
+            target:
+              entity_id: !input ems_mode_entity
+            data:
+              option: "{{ resolved_ems_mode_normal_option }}"
+          - wait_template: "{{ states(ems_mode_entity_id) == (resolved_ems_mode_normal_option | string) }}"
             timeout: "00:00:15"
             continue_on_timeout: true
 
