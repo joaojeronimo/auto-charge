@@ -74,9 +74,11 @@ blueprint:
           unit_of_measurement: "%"
 
     car_charge_port_sensor:
-      name: Car Charge Port Sensor
-      description: Sensor that shows whether the car charge port is connected (auto-starts when state is "Connected")
-      default: sensor.xpeng_161679_charge_port
+      name: Car Charge Port / Connector Sensor
+      description: >
+        Sensor that shows whether the car is plugged in (auto-starts on "Connected" or OCPP plugged-in states:
+        Preparing, Charging, SuspendedEV, SuspendedEVSE, Finishing).
+      default: sensor.charger_status_connector
       selector:
         entity:
           domain: sensor
@@ -227,7 +229,8 @@ action:
         {{ states(car_charge_port_entity) not in ['unavailable', 'unknown', 'none'] }}
       car_is_plugged_in: >
         {{ (car_charge_port_ready | bool(false))
-           and (states(car_charge_port_entity) | string | trim | lower) == 'connected' }}
+           and (states(car_charge_port_entity) | string | trim | lower)
+               in ['connected', 'preparing', 'charging', 'suspendedev', 'suspendedevse', 'finishing'] }}
       home_battery_charging_switch_ready: >
         {{ states(home_battery_charging_switch_entity) not in ['unavailable', 'unknown', 'none'] }}
       home_battery_is_charging: >
