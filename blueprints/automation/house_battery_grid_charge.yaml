@@ -65,6 +65,17 @@ blueprint:
           step: 1
           unit_of_measurement: "%"
 
+    solar_forecast_today_sensor:
+      name: Estimated Solar Production Today Sensor
+      description: >
+        Sensor that shows the estimated solar production for today (in kWh).
+        Used after midnight (once updated for the new day) so overnight off-peak charging
+        always evaluates the upcoming daytime solar forecast instead of the following day.
+      default: sensor.energy_production_today_2
+      selector:
+        entity:
+          domain: sensor
+
     solar_forecast_tomorrow_sensor:
       name: Estimated Solar Production Tomorrow Sensor
       description: Sensor that shows the estimated solar production for the next day (in kWh)
@@ -195,6 +206,7 @@ variables:
   cfg_max_grid_consumption: !input max_grid_consumption
   battery_soc_entity: !input battery_soc_sensor
   cfg_battery_start_threshold: !input battery_start_threshold
+  solar_forecast_today_entity: !input solar_forecast_today_sensor
   solar_forecast_tomorrow_entity: !input solar_forecast_tomorrow_sensor
   cfg_low_solar_threshold: !input low_solar_threshold
   cfg_high_solar_threshold: !input high_solar_threshold
@@ -219,6 +231,9 @@ trigger:
   - id: "battery_soc_changed"
     platform: state
     entity_id: !input battery_soc_sensor
+  - id: "solar_forecast_today_changed"
+    platform: state
+    entity_id: !input solar_forecast_today_sensor
   - id: "solar_forecast_changed"
     platform: state
     entity_id: !input solar_forecast_tomorrow_sensor
@@ -240,7 +255,16 @@ action:
       price_sensor_ready: "{{ states(energy_price_entity) not in ['unavailable', 'unknown', 'none'] }}"
       grid_consumption_ready: "{{ states(house_grid_consumption_entity) not in ['unavailable', 'unknown', 'none'] }}"
       battery_soc_ready: "{{ states(battery_soc_entity) not in ['unavailable', 'unknown', 'none'] }}"
-      solar_forecast_ready: "{{ states(solar_forecast_tomorrow_entity) not in ['unavailable', 'unknown', 'none'] }}"
+      solar_forecast_today_updated_ts: >
+        {{ as_timestamp(states[solar_forecast_today_entity].last_updated, default=0)
+           if (states[solar_forecast_today_entity] is defined and states[solar_forecast_today_entity] is not none)
+           else 0 }}
+      use_today_solar_forecast: >
+        {{ now().hour < 12
+           and states(solar_forecast_today_entity) not in ['unavailable', 'unknown', 'none']
+           and (solar_forecast_today_updated_ts | float(0)) >= as_timestamp(today_at('00:00:00')) }}
+      active_solar_forecast_entity: "{{ solar_forecast_today_entity if (use_today_solar_forecast | bool(false)) else solar_forecast_tomorrow_entity }}"
+      solar_forecast_ready: "{{ states(active_solar_forecast_entity) not in ['unavailable', 'unknown', 'none'] }}"
       fast_charging_soc_ready: "{{ states(fast_charging_soc_entity_id) not in ['unavailable', 'unknown', 'none'] }}"
       charge_switch_ready: "{{ states(battery_charge_switch_entity) not in ['unavailable', 'unknown', 'none'] }}"
       ems_mode_entity_ready: "{{ states(ems_mode_entity_id) not in ['unavailable', 'unknown', 'none'] }}"
@@ -248,7 +272,7 @@ action:
       current_energy_price: "{{ states(energy_price_entity) | float(999999) }}"
       house_grid_consumption: "{{ states(house_grid_consumption_entity) | float(999999) }}"
       battery_soc: "{{ states(battery_soc_entity) | float(100) }}"
-      solar_forecast_tomorrow: "{{ states(solar_forecast_tomorrow_entity) | float(0) }}"
+      solar_forecast_tomorrow: "{{ states(active_solar_forecast_entity) | float(0) }}"
       current_fast_charging_soc: "{{ states(fast_charging_soc_entity_id) | float(100) }}"
       charge_switch_active: "{{ states(battery_charge_switch_entity) == 'on' }}"
       charge_switch_last_changed_ts: >
